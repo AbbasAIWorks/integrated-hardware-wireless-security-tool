@@ -1,0 +1,26 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+logs/
+reports/*
+!reports/.gitkeep
+.pytest_cache/
+.streamlit/secrets.toml
+*.log
+
+# Environment variables and credentials
+.env
+.env.*
+!.env.example
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local database files
+*.db
+*.sqlite
+*.sqlite3

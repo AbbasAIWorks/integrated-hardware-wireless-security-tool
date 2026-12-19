@@ -1,0 +1,12 @@
+{
+  "name": "Budget IoT Camera (simulated)",
+  "secure_boot": false,
+  "firmware_signed": false,
+  "debug_ports_enabled": true,
+  "default_credentials": true,
+  "flash_encryption": false,
+  "tpm_or_secure_element": false,
+  "tamper_detection": false,
+  "rollback_protection": false,
+  "remote_management": "telnet"
+}

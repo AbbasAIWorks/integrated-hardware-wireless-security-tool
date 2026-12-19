@@ -1,0 +1,12 @@
+{
+  "name": "Smart Lock (simulated, hardened)",
+  "secure_boot": true,
+  "firmware_signed": true,
+  "debug_ports_enabled": false,
+  "default_credentials": false,
+  "flash_encryption": true,
+  "tpm_or_secure_element": true,
+  "tamper_detection": true,
+  "rollback_protection": true,
+  "remote_management": "ssh"
+}

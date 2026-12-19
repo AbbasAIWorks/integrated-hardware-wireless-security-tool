@@ -1,0 +1,10 @@
+{
+  "name": "Home Router (simulated, mixed)",
+  "secure_boot": true,
+  "firmware_signed": false,
+  "debug_ports_enabled": false,
+  "default_credentials": false,
+  "flash_encryption": false,
+  "rollback_protection": false,
+  "remote_management": "http"
+}
