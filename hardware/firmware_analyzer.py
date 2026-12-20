@@ -10,7 +10,8 @@ from pathlib import Path
 
 from core.config import HASH_CHUNK, MAX_FIRMWARE_BYTES
 from core.logger import get_logger
-from core.models import Finding, ModuleResult, Origin, Severity
+from core.models import (Finding, FindingKind, ModuleResult, Origin,
+                         Severity)
 
 log = get_logger()
 MODULE = "Hardware - Firmware"
@@ -113,49 +114,132 @@ def scrub(text: str) -> str:
                             t.decode("latin-1"))
 
 
-# (regex, title, severity, description, recommendation, is_vulnerability,
-#  redactor) - the redactor builds the ONLY text ever shown as evidence.
+# --- classification helpers -------------------------------------------
+# Placeholder / format-string values are NOT credentials: `token=${API_TOKEN}`
+# or `password=%02x%02x` is a template, not a secret baked into the image.
+_VAR_REF_RX = re.compile(
+    rb"\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_]\w*|\{\{.*?\}\}|\{[A-Za-z_]\w*\}"
+    rb"|<[^<>]*>|%\([A-Za-z_]\w*\)[sd]|%\d+\$[sdx]"
+    rb"|%[-+ #0]*\d*(?:\.\d+)?(?:hh|h|ll|l|z)?[sdixXucfpeEgG]")
+_MASK_RX = re.compile(rb"[xX*.?_#\-]{3,}")
+_NULLISH = {b"null", b"none", b"nil", b"undefined", b"empty"}
+
+
+def _is_placeholder(value: bytes | None) -> bool:
+    """True if `value` is only a variable reference / format specifier /
+    mask. A missing value (e.g. an AKIA... key ID) is a literal."""
+    if value is None:
+        return False
+    if _MASK_RX.fullmatch(value) or value.lower() in _NULLISH:
+        return True
+    rest = _VAR_REF_RX.sub(b"", value)
+    # Something was a template reference and nothing alphanumeric remains.
+    return rest != value and not re.search(rb"[A-Za-z0-9]", rest)
+
+
+def _refine_secret(matches, sample, title, desc):
+    """Literal values -> Indicator; only placeholders -> Observation."""
+    literal = [m for m in matches if not _is_placeholder(m.group(3))] \
+        if matches and matches[0].re.groups >= 3 else list(matches)
+    holders = [m for m in matches if m not in literal]
+    if not literal:
+        return (FindingKind.OBSERVATION, title[0], Severity.LOW, title[1],
+                holders)
+    if holders:
+        desc += (f" {len(holders)} further match(es) look like placeholders "
+                 "or format strings and are listed last.")
+    return FindingKind.INDICATOR, None, None, desc, literal + holders
+
+
+_BASE64_RX = re.compile(rb"[A-Za-z0-9+/=\s]*")
+
+
+def _has_key_body(sample: bytes, end: int) -> bool:
+    """A PEM header counts as key material only if base64 data follows and
+    is closed by an END line (not just a parser/library string)."""
+    window = sample[end:end + 8192]
+    idx = window.find(b"-----END")
+    if idx < 0:
+        return False
+    body = b"\n".join(ln for ln in window[:idx].splitlines()
+                      if b":" not in ln)  # skip Proc-Type/DEK-Info headers
+    if not _BASE64_RX.fullmatch(body):
+        return False
+    return len(re.sub(rb"\s", b"", body)) >= 8
+
+
+def _refine_private_key(matches, sample, *_):
+    real = [m for m in matches[:50] if _has_key_body(sample, m.end())]
+    if real:
+        rest = [m for m in matches if m not in real]
+        return (FindingKind.CONFIRMED, None, None, None, real + rest)
+    return (FindingKind.INDICATOR, "Private key header string (no key body "
+            "found)", Severity.MEDIUM,
+            "A PEM private-key header string was found but no key body "
+            "follows it. It may be a library or parser string rather than "
+            "an embedded key; manual verification is required.", matches)
+
+
+# (regex, title, severity, description, recommendation, kind, redactor
+#  [, refine]) - the redactor builds the ONLY text ever shown as evidence;
+#  the optional refine() may downgrade/upgrade the kind from the matches.
 STRING_RULES = [
     (re.compile(rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"),
      "Embedded private key material", Severity.CRITICAL,
      "A PEM private key header was found inside the firmware image. Only "
      "the header is reported; the key body is never shown.",
      "Remove private keys from firmware; provision unique keys per device "
-     "into secure storage.", True, _redact_default),
+     "into secure storage.", FindingKind.CONFIRMED, _redact_default,
+     _refine_private_key),
     (_CRED_RX,
      "Possible hard-coded credential", Severity.HIGH,
      "A string resembling a hard-coded password/secret assignment was "
      "found. The value is redacted. Manual verification is required to "
      "confirm it is a live credential.",
      "Remove default/hard-coded credentials; force unique credentials at "
-     "first use.", False, _redact_assignment),
+     "first use.", FindingKind.INDICATOR, _redact_assignment,
+     lambda ms, smp, *_: _refine_secret(
+         ms, smp, ("Credential-like placeholder string",
+                   "The match is a placeholder, variable reference or "
+                   "format string (for example ${VAR} or %s), not a "
+                   "literal credential."),
+         "A string resembling a hard-coded password/secret assignment was "
+         "found. The value is redacted. Manual verification is required "
+         "to confirm it is a live credential.")),
     (re.compile(rb"\bAKIA[0-9A-Z]{16}\b|\b(?i:(api[_-]?key))"
                 + _SEP + rb"([^\s\"',;&]{8,})"),
      "Possible embedded API key/token", Severity.HIGH,
      "A string resembling an API key or cloud access key was found. The "
      "value is redacted.",
      "Rotate the credential and load secrets at runtime, not at build time.",
-     False,
+     FindingKind.INDICATOR,
      lambda m: _redact_aws(m) if m.group(0).startswith(b"AKIA")
-     else _redact_assignment(m)),
+     else _redact_assignment(m),
+     lambda ms, smp, *_: _refine_secret(
+         ms, smp, ("API key-like placeholder string",
+                   "The match is a placeholder, variable reference or "
+                   "format string, not a literal key."),
+         "A string resembling an API key or cloud access key was found. "
+         "The value is redacted. Manual verification is required.")),
     (re.compile(rb"(?i)\btelnetd\b|\bdropbear\b.*-B"),
      "Telnet/insecure remote service reference", Severity.MEDIUM,
      "Firmware references a Telnet daemon, a cleartext remote-access "
      "protocol.",
-     "Disable Telnet; use SSH with key-based authentication.", False,
+     "Disable Telnet; use SSH with key-based authentication.",
+     FindingKind.INDICATOR,
      lambda m: _text(m.group(0))[:30]),
     (re.compile(rb"(?i)\b(?:uart|jtag|serial console|debug (?:mode|shell))\b"),
      "Debug interface reference", Severity.LOW,
      "Strings reference debug interfaces (UART/JTAG/debug shell). Their "
      "presence alone does not prove they are enabled.",
      "Verify debug interfaces are disabled or locked in production builds.",
-     False, _redact_default),
+     FindingKind.INDICATOR, _redact_default),
     (_URL_RX,
      "Cleartext HTTP URL", Severity.LOW,
      "Firmware contains plain HTTP URLs (e.g. update or telemetry "
      "endpoints). Credentials and query values inside URLs are redacted.",
      "Use HTTPS with certificate validation and signed update packages.",
-     False, _redact_url),
+     FindingKind.INDICATOR, _redact_url),
 ]
 
 
@@ -237,16 +321,22 @@ def analyze_firmware(path: str | Path) -> ModuleResult:
             recommendation="Unpack the image (e.g. binwalk) and re-analyze "
                            "the extracted filesystem."))
 
-    for rx, title, sev, desc, rec, is_vuln, redact in STRING_RULES:
+    for rx, title, sev, desc, rec, kind, redact, *extra in STRING_RULES:
         matches = list(rx.finditer(sample))
         if matches:
+            if extra:
+                k, t, sv, d, matches = extra[0](matches, sample, desc)
+                kind = k
+                title = t or title
+                sev = sv or sev
+                desc = d or desc
             # Raw match bytes are never stored: only redactor output is.
             shown = [redact(m) for m in matches[:3]]
             res.findings.append(Finding(
                 MODULE, title, sev, Origin.FILE, desc,
                 evidence=f"{len(matches)} match(es); samples (secret "
                          "values redacted): " + " | ".join(shown),
-                recommendation=rec, is_vulnerability=is_vuln))
+                recommendation=rec, kind=kind))
     # Defence in depth: no secret-looking value may survive in any text.
     for f in res.findings:
         f.evidence = scrub(f.evidence)

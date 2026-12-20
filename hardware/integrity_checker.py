@@ -5,7 +5,8 @@ import hmac
 import re
 from pathlib import Path
 
-from core.models import Finding, ModuleResult, Origin, Severity
+from core.models import (Finding, FindingKind, ModuleResult, Origin,
+                         Severity)
 from hardware.firmware_analyzer import sha256_file, validate_file
 
 MODULE = "Hardware - Integrity"
@@ -45,9 +46,10 @@ def verify_integrity(path: str | Path, trusted_hash: str) -> ModuleResult:
             Origin.FILE,
             "Current SHA-256 differs from the trusted SHA-256, so the file "
             "has changed since the baseline (tampering, corruption, or a "
-            "legitimate update).",
+            "legitimate update). This is an indicator needing review, not "
+            "a confirmed vulnerability.",
             evidence=f"trusted={trusted}\ncurrent={current}",
             recommendation="Do not flash this image. Re-download from the "
                            "vendor, verify its signature, and investigate "
-                           "the change.", is_vulnerability=True))
+                           "the change.", kind=FindingKind.INDICATOR))
     return res

@@ -52,4 +52,4 @@ def test_empty_results_rejected():
 
 def test_simulated_does_not_raise_overall_rating():
     d = build_report_data([run_replay_simulation()])
-    assert d["summary"]["overall_rating"] == "Informational"
+    assert d["summary"]["overall_rating"] == "Not rated"

@@ -13,6 +13,7 @@ from reportlab.platypus import (Paragraph, Preformatted, SimpleDocTemplate,
                                 Spacer, Table, TableStyle)
 
 from core.config import REPORT_DIR
+from core.models import kind_label
 
 SEV = {"Critical": "#7f1d1d", "High": "#c2410c", "Medium": "#b45309",
        "Low": "#1d4ed8", "Informational": "#475569"}
@@ -37,10 +38,17 @@ def write_pdf_report(data: dict, path: str | Path | None = None) -> Path:
             ["Assessment date", data["assessment_date"]],
             ["Assessor", data.get("assessor") or "-"],
             ["Overall rating*", s["overall_rating"]],
+            ["Confirmed vulnerabilities", str(s["confirmed_count"])],
+            ["Indicators needing review", str(s["indicator_count"]) + (
+                f" (highest: {s['highest_indicator_severity']})"
+                if s.get("highest_indicator_severity") else "")],
+            ["Observations", str(s["observation_count"])],
+            ["Simulated results", str(s["simulated_count"])],
             ["Total checks", str(s["total_checks"])]]
-    t = Table([[P(a), P(b)] for a, b in info], colWidths=[40 * mm, 130 * mm])
+    t = Table([[P(a), P(b)] for a, b in info], colWidths=[55 * mm, 115 * mm])
     t.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), .4, colors.grey)]))
-    el += [t, P("*Based on real and file-based results only; simulated and "
+    el += [t, P("*Based on confirmed vulnerabilities from real and file-based "
+                "results only; indicators, observations, simulated and "
                 "inconclusive results are excluded."), Spacer(1, 8),
            Paragraph("Overall summary", ss["Heading2"]), P(s["summary_text"]),
            Spacer(1, 6), Paragraph("Modules tested", ss["Heading2"])]
@@ -58,8 +66,7 @@ def write_pdf_report(data: dict, path: str | Path | None = None) -> Path:
                 f' <b>{escape(f["title"])}</b>')
         el.append(Paragraph(head, ss["Heading4"]))
         el.append(P(f"{f['module']}  |  {f['origin']}  |  "
-                    + ("Weakness indicator" if f["is_vulnerability"]
-                       else "Observation"),
+                    + kind_label(f.get("kind"), f.get("is_vulnerability")),
                     ParagraphStyle("s", parent=body, textColor=colors.grey)))
         el.append(P(f["description"]))
         if f["evidence"]:

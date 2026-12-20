@@ -29,6 +29,33 @@ class Origin(str, Enum):
     INCONCLUSIVE = "Inconclusive check"  # data insufficient to decide
 
 
+class FindingKind(str, Enum):
+    """How well supported a finding is (independent of its Origin)."""
+    CONFIRMED = "Confirmed"      # sufficiently supported vulnerability
+    INDICATOR = "Indicator"      # suspicious; needs manual investigation
+    OBSERVATION = "Observation"  # informational / neutral output
+
+    @property
+    def label(self) -> str:
+        return KIND_LABELS[self]
+
+
+KIND_LABELS = {
+    FindingKind.CONFIRMED: "Confirmed vulnerability",
+    FindingKind.INDICATOR: "Indicator - needs review",
+    FindingKind.OBSERVATION: "Observation",
+}
+
+
+def kind_label(kind: "FindingKind | str | None",
+               is_vulnerability: bool = False) -> str:
+    """Display label for a kind (or legacy is_vulnerability flag)."""
+    if kind is None:
+        kind = (FindingKind.CONFIRMED if is_vulnerability
+                else FindingKind.OBSERVATION)
+    return FindingKind(kind).label
+
+
 @dataclass
 class Finding:
     module: str
@@ -38,13 +65,28 @@ class Finding:
     description: str
     evidence: str = ""
     recommendation: str = ""
-    # A confirmed weakness vs. a plain observation (see spec section 8).
+    # Legacy flag, kept for backward compatibility. `kind` is the source of
+    # truth: is_vulnerability is derived from it (kind is CONFIRMED).
     is_vulnerability: bool = False
+    # If omitted: CONFIRMED when is_vulnerability is True, else OBSERVATION.
+    kind: FindingKind | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind is None:
+            self.kind = (FindingKind.CONFIRMED if self.is_vulnerability
+                         else FindingKind.OBSERVATION)
+        else:
+            self.kind = FindingKind(self.kind)
+            if self.is_vulnerability and self.kind is not FindingKind.CONFIRMED:
+                raise ValueError("is_vulnerability=True conflicts with "
+                                 f"kind={self.kind.value}")
+        self.is_vulnerability = self.kind is FindingKind.CONFIRMED
 
     def to_dict(self) -> dict:
         d = asdict(self)
         d["severity"] = self.severity.value
         d["origin"] = self.origin.value
+        d["kind"] = self.kind.value
         return d
 
 

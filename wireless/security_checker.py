@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from core.models import Severity
+from core.models import FindingKind, Severity
 
 
 @dataclass
@@ -13,6 +13,14 @@ class Assessment:
     description: str
     recommendation: str
     is_vulnerability: bool = False
+    # Explicit kind wins; otherwise derived from is_vulnerability.
+    kind: FindingKind | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind is None:
+            self.kind = (FindingKind.CONFIRMED if self.is_vulnerability
+                         else FindingKind.OBSERVATION)
+        self.is_vulnerability = self.kind is FindingKind.CONFIRMED
 
 
 def normalize_windows_auth(auth: str, cipher: str = "") -> str:
@@ -76,7 +84,8 @@ def assess_security(protocol: str, ciphers: set[str] | None = None,
                 "WPA3 transition mode", Severity.LOW,
                 "Mixed WPA2/WPA3 mode lets clients fall back to WPA2, "
                 "weakening WPA3 protections (downgrade exposure).",
-                "Use WPA3-only if all clients support it."))
+                "Use WPA3-only if all clients support it.",
+                kind=FindingKind.INDICATOR))
     elif protocol in ("WPA3-Personal", "WPA3-Enterprise", "OWE"):
         out.append(Assessment(
             f"{protocol} in use", Severity.INFO,
@@ -106,5 +115,6 @@ def assess_security(protocol: str, ciphers: set[str] | None = None,
         out.append(Assessment(
             "Management frame protection (PMF) not enabled", Severity.LOW,
             "Without 802.11w, deauthentication/disassociation frames can be "
-            "forged.", "Enable PMF (optional/required) on the access point."))
+            "forged.", "Enable PMF (optional/required) on the access point.",
+            kind=FindingKind.INDICATOR))
     return out

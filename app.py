@@ -64,8 +64,7 @@ def show_findings(res: ModuleResult) -> None:
         with st.expander(f"{ICON[f.severity.value]} {f.severity.value} - "
                          f"{f.title}"):
             st.markdown(f"**Origin:** {f.origin.value}  |  "
-                        + ("**Weakness indicator**" if f.is_vulnerability
-                           else "Observation"))
+                        f"**{f.kind.label}**")
             st.write(f.description)
             if f.evidence:
                 st.code(f.evidence, language="text")
@@ -142,8 +141,18 @@ if page == "Dashboard":
     c[2].metric("Findings", summ["total_findings"] if summ else 0)
     c[3].metric("Overall rating*", summ["overall_rating"] if summ else "-")
     if summ:
-        st.caption("*Real and file-based results only; simulated and "
-                   "inconclusive results are excluded.")
+        k = st.columns(4)
+        k[0].metric("Confirmed vulnerabilities", summ["confirmed_count"])
+        top = summ["highest_indicator_severity"]
+        k[1].metric("Indicators needing review", summ["indicator_count"],
+                    help=f"Highest indicator severity: {top}" if top
+                    else "No indicators.")
+        k[2].metric("Observations", summ["observation_count"])
+        k[3].metric("Simulated results", summ["simulated_count"])
+        st.caption("*Overall rating counts confirmed real or file-based "
+                   "vulnerabilities only; indicators, observations, "
+                   "simulated and inconclusive results are excluded."
+                   + (f" Highest indicator severity: {top}." if top else ""))
         st.subheader("Findings by severity")
         st.bar_chart(pd.Series(summ["severity_counts"]))
         st.subheader("Findings by origin")

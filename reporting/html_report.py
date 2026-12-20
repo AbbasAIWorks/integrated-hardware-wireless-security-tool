@@ -6,6 +6,7 @@ from html import escape
 from pathlib import Path
 
 from core.config import REPORT_DIR
+from core.models import kind_label
 
 SEV_COLORS = {"Critical": "#7f1d1d", "High": "#c2410c", "Medium": "#b45309",
               "Low": "#1d4ed8", "Informational": "#475569"}
@@ -38,11 +39,12 @@ def render_html(data: dict) -> str:
     counts = "".join(
         f"<td>{_badge(k)}<br>{v}</td>"
         for k, v in s["severity_counts"].items())
+    top = (f" (highest: {escape(s['highest_indicator_severity'])})"
+           if s.get("highest_indicator_severity") else "")
     finds = []
     for f in data["findings"]:
         sim = " sim" if f["origin"] == "Simulated result" else ""
-        vuln = ("Confirmed weakness indicator" if f["is_vulnerability"]
-                else "Observation")
+        vuln = escape(kind_label(f.get("kind"), f.get("is_vulnerability")))
         ev = (f"<b>Evidence</b><pre>{escape(f['evidence'])}</pre>"
               if f["evidence"] else "")
         rec = (f"<p><b>Recommendation:</b> {escape(f['recommendation'])}</p>"
@@ -66,10 +68,17 @@ def render_html(data: dict) -> str:
 <tr><th>Assessment date</th><td>{escape(data['assessment_date'])}</td></tr>
 <tr><th>Assessor</th><td>{escape(data.get('assessor') or '-')}</td></tr>
 <tr><th>Overall rating*</th><td>{_badge(s['overall_rating'])}</td></tr></table>
-<p style="font-size:12px">*Based on real and file-based results only.
-Simulated and inconclusive results do not affect it.</p></div>
+<p style="font-size:12px">*Based on confirmed vulnerabilities from real and
+file-based results only. Indicators, observations, simulated and
+inconclusive results do not affect it.</p></div>
 <h2>Overall summary</h2><div class="card"><p>{escape(s['summary_text'])}</p>
-<table><tr>{counts}</tr></table><p>Total checks performed:
+<table><tr>{counts}</tr></table>
+<table>
+<tr><th>Confirmed vulnerabilities</th><td>{s['confirmed_count']}</td></tr>
+<tr><th>Indicators needing review</th><td>{s['indicator_count']}{top}</td></tr>
+<tr><th>Observations</th><td>{s['observation_count']}</td></tr>
+<tr><th>Simulated results</th><td>{s['simulated_count']}</td></tr></table>
+<p>Total checks performed:
 {s['total_checks']}</p></div>
 <h2>Modules tested</h2><div class="card"><table>
 <tr><th>Module</th><th>Target</th><th>Checks</th></tr>{rows}</table></div>

@@ -112,7 +112,7 @@ def evaluate_network(ssid: str, auth: str, cipher: str,
             evidence=f"SSID={ssid}; Authentication={auth}; Cipher={cipher}; "
                      f"Protocol={protocol}",
             recommendation=a.recommendation,
-            is_vulnerability=a.is_vulnerability))
+            kind=a.kind))
     return findings
 
 

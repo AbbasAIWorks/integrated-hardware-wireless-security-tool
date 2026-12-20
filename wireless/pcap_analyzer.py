@@ -8,7 +8,8 @@ from pathlib import Path
 
 from core.config import DEAUTH_FLOOD_THRESHOLD, MAX_PCAP_BYTES, MAX_PCAP_PACKETS
 from core.logger import get_logger
-from core.models import Finding, ModuleResult, Origin, Severity
+from core.models import (Finding, FindingKind, ModuleResult, Origin,
+                         Severity)
 from wireless.security_checker import assess_security
 
 logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
@@ -218,7 +219,7 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
                              f"ciphers={sorted(ap['ciphers'])}; "
                              f"PMF={ap['pmf']}",
                     recommendation=a.recommendation,
-                    is_vulnerability=a.is_vulnerability))
+                    kind=a.kind))
         res.checks_performed += 1
         mgmt = counts["deauth"] + counts["disassoc"]
         if mgmt >= DEAUTH_FLOOD_THRESHOLD:
@@ -233,7 +234,8 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
                          f"disassoc={counts['disassoc']} "
                          f"(threshold {DEAUTH_FLOOD_THRESHOLD})",
                 recommendation="Enable 802.11w (PMF) and investigate the "
-                               "source of the frames."))
+                               "source of the frames.",
+                kind=FindingKind.INDICATOR))
         res.checks_performed += 1
         if counts["eapol"]:
             res.findings.append(Finding(
@@ -255,7 +257,8 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
             f"{proto} traffic is unencrypted and can be read by anyone who "
             "can capture it.", evidence=f"{n} packet(s)",
             recommendation="Use the encrypted equivalent (SSH, HTTPS, "
-                           "FTPS/SFTP, POP3S/IMAPS)."))
+                           "FTPS/SFTP, POP3S/IMAPS).",
+            kind=FindingKind.INDICATOR))
     if credentials:
         kinds = sorted({f"{p} ({d})" for p, d in credentials})
         res.findings.append(Finding(
@@ -265,7 +268,7 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
             "deliberately not displayed.",
             evidence=f"{len(credentials)} occurrence(s): {', '.join(kinds)}",
             recommendation="Stop using cleartext authentication and rotate "
-                           "affected credentials.", is_vulnerability=True))
+                           "affected credentials.", kind=FindingKind.CONFIRMED))
     res.checks_performed += 1
     for ip, macs in arp_map.items():
         if len(macs) > 1:
@@ -277,5 +280,6 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
                 "Indicator only.",
                 evidence=f"IP {ip} claimed by {sorted(macs)}",
                 recommendation="Enable dynamic ARP inspection / static "
-                               "ARP entries on critical hosts."))
+                               "ARP entries on critical hosts.",
+                kind=FindingKind.INDICATOR))
     return res
