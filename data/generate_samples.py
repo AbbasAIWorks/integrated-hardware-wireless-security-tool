@@ -62,8 +62,8 @@ def make_profiles():
 
 def make_pcaps():
     from scapy.all import (ARP, IP, TCP, Dot11, Dot11Beacon, Dot11Deauth,
-                           Dot11Elt, EAPOL, Ether, LLC, SNAP, Raw, RadioTap,
-                           wrpcap)
+                           Dot11Elt, Dot11WEP, EAPOL, Ether, LLC, SNAP, Raw,
+                           RadioTap, wrpcap)
     from scapy.utils import PcapNgWriter
     PCAP_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -104,6 +104,16 @@ def make_pcaps():
                                        addr2=ap, addr3=ap) / LLC() / SNAP(code=0x888e)
                     / EAPOL(type=3)
                     / Raw(b"\x02" + b"\x00" * 90))
+    # WEP-encrypted data frames of the WEP access point (to-DS + protected,
+    # WEP IV with the ExtIV bit clear): the supporting evidence that lets
+    # the analyzer *confirm* WEP instead of merely suspecting it from the
+    # Privacy bit. Appended last so the PCAPNG subset above is unchanged.
+    for i in range(3):
+        wifi.append(RadioTap() / Dot11(
+            type=2, subtype=0, FCfield=0x41, addr1="00:11:22:33:44:02",
+            addr2="aa:bb:cc:dd:ee:02", addr3="00:11:22:33:44:02")
+            / Dot11WEP(iv=bytes([i, 0, 0]), keyid=0, wepdata=b"\x00" * 24,
+                       icv=0))
     wrpcap(str(PCAP_DIR / "wifi_monitor_demo.pcap"), wifi)
 
     # PCAPNG variant (subset) to exercise the PCAPNG reader.

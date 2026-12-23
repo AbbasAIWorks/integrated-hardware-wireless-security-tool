@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import struct
+import zlib
 from collections import defaultdict
 from pathlib import Path
 
@@ -10,92 +11,122 @@ from core.config import DEAUTH_FLOOD_THRESHOLD, MAX_PCAP_BYTES, MAX_PCAP_PACKETS
 from core.logger import get_logger
 from core.models import (Finding, FindingKind, ModuleResult, Origin,
                          Severity)
+from wireless import ie_parser
+from wireless.ie_parser import SecurityInfo, classify_security, parse_rsn
 from wireless.security_checker import assess_security
 
 logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
 from scapy.all import (ARP, TCP, Dot11, Dot11Beacon, Dot11Deauth,  # noqa: E402
-                       Dot11Disas, Dot11Elt, Dot11ProbeResp, EAPOL, IP, Raw,
-                       PcapReader)
+                       Dot11Disas, Dot11FCS, Dot11ProbeResp, EAPOL, IP,
+                       Raw, RadioTap, PcapReader)
+try:  # QoS data frames carry an extra layer before the (encrypted) payload
+    from scapy.all import Dot11QoS  # noqa: E402
+except ImportError:  # pragma: no cover - very old Scapy
+    Dot11QoS = None
 
 log = get_logger()
 MODULE = "Wireless - PCAP Analysis"
 
-CIPHERS = {1: "WEP40", 2: "TKIP", 4: "CCMP", 5: "WEP104", 8: "GCMP",
-           9: "GCMP-256", 10: "CCMP-256"}
-AKMS = {1: "802.1X", 2: "PSK", 3: "FT-802.1X", 4: "FT-PSK",
-        5: "802.1X-SHA256", 6: "PSK-SHA256", 8: "SAE", 9: "FT-SAE",
-        18: "OWE"}
+# Suite tables now live in wireless.ie_parser (names kept for compatibility).
+CIPHERS = ie_parser.CIPHERS
+AKMS = ie_parser.AKMS
 CLEARTEXT_PORTS = {21: "FTP", 23: "Telnet", 80: "HTTP", 110: "POP3",
                    143: "IMAP"}
 
 
 def _parse_rsn_body(body: bytes, offset: int = 0) -> dict | None:
-    """Parse RSN/WPA information-element body.  `offset` skips the 4-byte
-    vendor header for the WPA(v1) element."""
-    try:
-        b = body[offset:]
-        pos = 2  # version
-        pos += 4  # group cipher
-        n_pair = struct.unpack_from("<H", b, pos)[0]
-        pos += 2
-        pairwise = {CIPHERS.get(b[pos + 4 * i + 3], f"type{b[pos + 4 * i + 3]}")
-                    for i in range(n_pair)}
-        pos += 4 * n_pair
-        n_akm = struct.unpack_from("<H", b, pos)[0]
-        pos += 2
-        akm = {AKMS.get(b[pos + 4 * i + 3], f"type{b[pos + 4 * i + 3]}")
-               for i in range(n_akm)}
-        pos += 4 * n_akm
-        caps = struct.unpack_from("<H", b, pos)[0] if len(b) >= pos + 2 else 0
-        return {"pairwise": pairwise, "akm": akm,
-                "mfpc": bool(caps & 0x80), "mfpr": bool(caps & 0x40)}
-    except (struct.error, IndexError):
+    """Compatibility wrapper around `ie_parser.parse_rsn`: returns the old
+    dict form, or None if the element is malformed. `offset=4` parses a
+    WPA(v1) vendor element body (the 4-byte OUI+type header is skipped)."""
+    info = parse_rsn(body[offset:], wpa1=bool(offset))
+    if info.error:
         return None
+    return {"pairwise": info.pairwise, "akm": info.akm,
+            "mfpc": info.mfpc, "mfpr": info.mfpr}
+
+
+def _fcs_matches(frame: bytes) -> bool:
+    """True if the last 4 bytes of an 802.11 MAC frame are its CRC-32."""
+    # 24-byte management header + 4-byte FCS; the FCS is little endian.
+    return (len(frame) >= 28
+            and struct.pack("<I", zlib.crc32(frame[:-4])) == frame[-4:])
+
+
+def _check_fcs(pkt, body: bytes,
+               truncated: bool) -> tuple[bytes, str | None, str | None]:
+    """Verify the FCS of a management frame.
+
+    Returns ``(body, note, failure)``: `body` without any verified FCS, an
+    optional note, and the reason the frame must not be trusted (or None)."""
+    flags = pkt[RadioTap].Flags if pkt.haslayer(RadioTap) else None
+    if flags is not None and flags.badFCS:
+        return body, None, "frame failed FCS check (flagged bad by capture)"
+    dot11 = pkt[Dot11]
+    announced = (isinstance(dot11, Dot11FCS)
+                 or bool(flags is not None and flags.FCS))
+    if truncated:                       # the real FCS was not captured
+        note = "FCS not verified: frame truncated" if announced else None
+        return body, note, None
+    frame = bytes(getattr(dot11, "original", None) or b"")  # no radiotap
+    valid = _fcs_matches(frame)
+    if announced and not valid:
+        return body, None, "frame failed FCS check (announced FCS is wrong)"
+    # Scapy has already removed the FCS from the body of a Dot11FCS frame.
+    if (valid and not isinstance(dot11, Dot11FCS)
+            and frame.endswith(body) and len(body) >= 4):
+        return body[:-4], "verified FCS removed", None
+    return body, None, None
 
 
 def classify_ap(pkt) -> dict:
-    """Derive security info from a beacon / probe response."""
+    """Derive security info from a beacon / probe response.
+
+    Decisions come from the raw frame bytes (see `wireless.ie_parser`), not
+    from Scapy's information-element layers."""
     layer = pkt[Dot11Beacon] if pkt.haslayer(Dot11Beacon) \
         else pkt[Dot11ProbeResp]
+    raw = bytes(getattr(layer, "original", None) or bytes(layer))
+    wirelen = getattr(pkt, "wirelen", None)
+    truncated = bool(wirelen and wirelen > len(getattr(pkt, "original", b"")
+                                               or b"") > 0)
+    raw, fcs_note, fcs_failure = _check_fcs(pkt, raw, truncated)
     # Fixed params: timestamp(8) + interval(2) + capability(2, little endian)
-    cap = struct.unpack_from("<H", bytes(layer), 10)[0]
-    privacy = bool(cap & 0x0010)
-    ssid, rsn, wpa = "", None, None
-    elt = pkt.getlayer(Dot11Elt)
-    while elt is not None and isinstance(elt, Dot11Elt):
-        if elt.ID == 0:
-            ssid = elt.info.decode("utf-8", "replace")
-        elif elt.ID == 48:
-            rsn = _parse_rsn_body(bytes(elt.info))
-        elif elt.ID == 221 and bytes(elt.info[:4]) == b"\x00\x50\xf2\x01":
-            wpa = _parse_rsn_body(bytes(elt.info), offset=4)
-        elt = elt.payload.getlayer(Dot11Elt)
-
-    ciphers: set[str] = set()
-    pmf = None
-    if rsn:
-        akm = rsn["akm"]
-        ciphers |= rsn["pairwise"]
-        if "OWE" in akm:
-            proto = "OWE"
-        elif "SAE" in akm and (akm & {"PSK", "PSK-SHA256", "FT-PSK"}):
-            proto = "WPA2/WPA3-Personal"
-        elif "SAE" in akm or "FT-SAE" in akm:
-            proto = "WPA3-Personal"
-        elif akm & {"802.1X", "FT-802.1X", "802.1X-SHA256"}:
-            proto = "WPA2-Enterprise"
-        else:
-            proto = "WPA2-Personal"
-        pmf = ("required" if rsn["mfpr"] else
-               "capable" if rsn["mfpc"] else "none")
-    elif wpa:
-        proto = "WPA"
-        ciphers |= wpa["pairwise"]
-    elif privacy:
-        proto = "WEP"
+    if len(raw) < 12:
+        sec = SecurityInfo(reason="frame too short for the fixed parameters"
+                                  f" ({len(raw)} of 12 bytes)",
+                           ie_complete=False)
     else:
-        proto = "Open"
-    return {"ssid": ssid, "protocol": proto, "ciphers": ciphers, "pmf": pmf}
+        privacy = bool(struct.unpack_from("<H", raw, 10)[0] & 0x0010)
+        sec = classify_security(raw[12:], privacy, truncated=truncated)
+    if fcs_failure:
+        # Any byte may be wrong: keep only the SSID label, give no verdict.
+        sec = SecurityInfo(ssid=sec.ssid, reason=fcs_failure,
+                           ie_complete=False)
+    if fcs_note:
+        sec.notes.append(fcs_note)
+    return {"ssid": sec.ssid, "protocol": sec.protocol,
+            "ciphers": sec.ciphers, "pmf": sec.pmf,
+            "akm": sec.akm, "group_cipher": sec.group_cipher,
+            "status": sec.status, "reason": sec.reason,
+            "wpa1_also": sec.wpa1_also, "ie_complete": sec.ie_complete,
+            "notes": sec.notes}
+
+
+def _wep_data_bssid(pkt) -> str | None:
+    """BSSID of a protected data frame that carries a WEP-style IV (the
+    ExtIV bit of the key-id byte is clear; TKIP/CCMP set it), else None."""
+    d = pkt[Dot11]
+    fc = int(d.FCfield)
+    if d.type != 2 or not fc & 0x40:
+        return None
+    body = d.payload
+    while Dot11QoS is not None and isinstance(body, Dot11QoS):
+        body = body.payload
+    data = bytes(getattr(body, "original", None) or bytes(body))
+    if len(data) < 8 or data[3] & 0x20:
+        return None
+    ds = fc & 0x03
+    return {0: d.addr3, 1: d.addr1, 2: d.addr2}.get(ds)
 
 
 def validate_pcap(path: str | Path) -> Path:
@@ -123,6 +154,7 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
     counts = defaultdict(int)
     arp_map: dict[str, set[str]] = defaultdict(set)
     cleartext: dict[str, int] = defaultdict(int)
+    wep_frames: dict[str, int] = defaultdict(int)
     credentials: list[tuple[str, str]] = []
     total = 0
     truncated = False
@@ -142,13 +174,22 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
                 counts["dot11"] += 1
                 if pkt.haslayer(Dot11Beacon) or pkt.haslayer(Dot11ProbeResp):
                     bssid = pkt[Dot11].addr3 or "unknown"
-                    aps.setdefault(bssid, classify_ap(pkt))
+                    known = aps.get(bssid)
+                    if known is None or known["status"] == "unknown":
+                        # A later, readable frame may replace an unreadable
+                        # (e.g. snaplen-truncated) first frame.
+                        new = classify_ap(pkt)
+                        if known is None or new["status"] != "unknown":
+                            aps[bssid] = new
                 if pkt.haslayer(Dot11Deauth):
                     counts["deauth"] += 1
                 if pkt.haslayer(Dot11Disas):
                     counts["disassoc"] += 1
                 if pkt[Dot11].FCfield & 0x40:
                     counts["protected_data"] += 1
+                    wep_bssid = _wep_data_bssid(pkt)
+                    if wep_bssid:
+                        wep_frames[wep_bssid.lower()] += 1
             if pkt.haslayer(EAPOL):
                 counts["eapol"] += 1
             if pkt.haslayer(ARP) and pkt[ARP].op == 2:
@@ -174,8 +215,9 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
         "dot11_frames": counts["dot11"], "eapol_frames": counts["eapol"],
         "deauth_frames": counts["deauth"],
         "disassoc_frames": counts["disassoc"],
-        "access_points": {b: {**a, "ciphers": sorted(a["ciphers"])}
-                          for b, a in aps.items()},
+        "access_points": {
+            b: {**a, "ciphers": sorted(a["ciphers"]),
+                "akm": sorted(a["akm"])} for b, a in aps.items()},
         "cleartext_packets": dict(cleartext),
     })
     res.findings.append(Finding(
@@ -210,14 +252,41 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
                 "because no beacon or probe-response frames were present."))
         for bssid, ap in aps.items():
             res.checks_performed += 1
-            for a in assess_security(ap["protocol"], ap["ciphers"],
-                                     ap["pmf"]):
+            label = ap["ssid"] or "hidden"
+            if ap["status"] == "unknown":
                 res.findings.append(Finding(
-                    MODULE, f"{a.title} [{ap['ssid'] or 'hidden'}]",
+                    MODULE, f"Security configuration could not be "
+                            f"determined [{label}]",
+                    Severity.INFO, Origin.INCONCLUSIVE,
+                    "The beacon/probe-response information elements are "
+                    "malformed, truncated or incomplete, so the network's "
+                    "security protocol could not be established. No "
+                    "security verdict is given (this is not a WEP or Open "
+                    "finding).",
+                    evidence=f"BSSID={bssid}; reason={ap['reason']}",
+                    recommendation="Re-capture with a full snapshot length "
+                                   "(snaplen) and inspect the access "
+                                   "point manually."))
+                continue
+            n_wep = wep_frames.get(bssid.lower(), 0)
+            evidence = (f"BSSID={bssid}; protocol={ap['protocol']}; "
+                        f"ciphers={sorted(ap['ciphers'])}; "
+                        f"PMF={ap['pmf']}")
+            if ap["group_cipher"]:
+                evidence += f"; group={ap['group_cipher']}"
+            if ap["akm"]:
+                evidence += f"; AKM={sorted(ap['akm'])}"
+            if ap["protocol"] == "WEP":
+                evidence += f"; wep_data_frames={n_wep}"
+            for a in assess_security(ap["protocol"], ap["ciphers"],
+                                     ap["pmf"],
+                                     group_cipher=ap["group_cipher"],
+                                     wpa1_also=ap["wpa1_also"],
+                                     wep_confirmed=n_wep > 0):
+                res.findings.append(Finding(
+                    MODULE, f"{a.title} [{label}]",
                     a.severity, Origin.FILE, a.description,
-                    evidence=f"BSSID={bssid}; protocol={ap['protocol']}; "
-                             f"ciphers={sorted(ap['ciphers'])}; "
-                             f"PMF={ap['pmf']}",
+                    evidence=evidence,
                     recommendation=a.recommendation,
                     kind=a.kind))
         res.checks_performed += 1
