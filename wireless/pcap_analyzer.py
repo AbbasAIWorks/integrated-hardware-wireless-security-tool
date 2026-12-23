@@ -12,6 +12,7 @@ from core.logger import get_logger
 from core.models import (Finding, FindingKind, ModuleResult, Origin,
                          Severity)
 from wireless import ie_parser
+from wireless.credential_detector import CredentialDetector
 from wireless.ie_parser import SecurityInfo, classify_security, parse_rsn
 from wireless.security_checker import assess_security
 
@@ -156,6 +157,7 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
     cleartext: dict[str, int] = defaultdict(int)
     wep_frames: dict[str, int] = defaultdict(int)
     credentials: list[tuple[str, str]] = []
+    detector = CredentialDetector()      # HTTP Basic and Telnet
     total = 0
     truncated = False
 
@@ -200,15 +202,15 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
                              if x in CLEARTEXT_PORTS), None)
                 if port is not None:
                     cleartext[CLEARTEXT_PORTS[port]] += 1
+                    detector.observe(pkt)
                     if pkt.haslayer(Raw):
                         data = bytes(pkt[Raw].load)
                         low = data.lower()
                         if port == 21 and low.startswith(b"pass "):
                             credentials.append(("FTP", "PASS command"))
-                        elif b"authorization: basic" in low:
-                            credentials.append(("HTTP", "Basic auth header"))
-                        elif port == 23 and b"password" in low:
-                            credentials.append(("Telnet", "password prompt"))
+
+    confirmed, possible = detector.results()
+    credentials += confirmed
 
     res.details.update({
         "total_packets": total, "truncated": truncated,
@@ -338,6 +340,18 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
             evidence=f"{len(credentials)} occurrence(s): {', '.join(kinds)}",
             recommendation="Stop using cleartext authentication and rotate "
                            "affected credentials.", kind=FindingKind.CONFIRMED))
+    if possible:
+        kinds = sorted({f"{p} ({d})" for p, d in possible})
+        res.findings.append(Finding(
+            MODULE, "Possible cleartext credential exchange", Severity.MEDIUM,
+            Origin.FILE,
+            "Credential-related traffic was seen, but the capture does not "
+            "show enough to confirm that a credential was sent. Values are "
+            "not displayed.",
+            evidence=f"{len(possible)} occurrence(s): {', '.join(kinds)}",
+            recommendation="Review the session in an authorised packet "
+                           "viewer and use encrypted protocols.",
+            kind=FindingKind.INDICATOR))
     res.checks_performed += 1
     for ip, macs in arp_map.items():
         if len(macs) > 1:
