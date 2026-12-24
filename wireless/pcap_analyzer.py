@@ -17,9 +17,10 @@ from wireless.ie_parser import SecurityInfo, classify_security, parse_rsn
 from wireless.security_checker import assess_security
 
 logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
-from scapy.all import (ARP, TCP, Dot11, Dot11Beacon, Dot11Deauth,  # noqa: E402
-                       Dot11Disas, Dot11FCS, Dot11ProbeResp, EAPOL, IP,
-                       Raw, RadioTap, PcapReader)
+from scapy.all import (ARP, TCP, CookedLinux, Dot11, Dot11Beacon,  # noqa: E402
+                       Dot11Deauth, Dot11Disas, Dot11FCS, Dot11ProbeResp,
+                       Dot1Q, EAPOL, Ether, IP, Raw, RadioTap, PcapReader,
+                       SNAP)
 try:  # QoS data frames carry an extra layer before the (encrypted) payload
     from scapy.all import Dot11QoS  # noqa: E402
 except ImportError:  # pragma: no cover - very old Scapy
@@ -44,6 +45,26 @@ def _parse_rsn_body(body: bytes, offset: int = 0) -> dict | None:
         return None
     return {"pairwise": info.pairwise, "akm": info.akm,
             "mfpc": info.mfpc, "mfpr": info.mfpr}
+
+
+# Layers whose protocol field can announce ARP, with that field's name.
+_ETHERTYPE_FIELDS = ((Ether, "type"), (Dot1Q, "type"),
+                     (CookedLinux, "proto"), (SNAP, "code"))
+
+
+def _announces_arp(pkt) -> bool:
+    """True for a decoded ARP layer, or an ARP EtherType that Scapy could
+    not decode (truncated, or impossible address lengths)."""
+    if pkt.haslayer(ARP):
+        return True
+    return any(pkt.haslayer(layer) and getattr(pkt[layer], name) == 0x0806
+               for layer, name in _ETHERTYPE_FIELDS)
+
+
+def _is_ipv4_ethernet_arp(arp) -> bool:
+    """Only this shape gives `str` addresses; others decode as `bytes`."""
+    return (arp.hwtype == 1 and arp.ptype == 0x0800
+            and arp.hwlen == 6 and arp.plen == 4)
 
 
 def _fcs_matches(frame: bytes) -> bool:
@@ -158,6 +179,7 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
     wep_frames: dict[str, int] = defaultdict(int)
     credentials: list[tuple[str, str]] = []
     detector = CredentialDetector()      # HTTP Basic and Telnet
+    arp_skipped = 0
     total = 0
     truncated = False
 
@@ -194,8 +216,12 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
                         wep_frames[wep_bssid.lower()] += 1
             if pkt.haslayer(EAPOL):
                 counts["eapol"] += 1
-            if pkt.haslayer(ARP) and pkt[ARP].op == 2:
-                arp_map[pkt[ARP].psrc].add(pkt[ARP].hwsrc.lower())
+            if _announces_arp(pkt):
+                arp = pkt.getlayer(ARP)
+                if arp is None or not _is_ipv4_ethernet_arp(arp):
+                    arp_skipped += 1
+                elif arp.op == 2:
+                    arp_map[arp.psrc].add(arp.hwsrc.lower())
             if pkt.haslayer(TCP) and pkt.haslayer(IP):
                 tcp = pkt[TCP]
                 port = next((x for x in (tcp.dport, tcp.sport)
@@ -353,6 +379,16 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
                            "viewer and use encrypted protocols.",
             kind=FindingKind.INDICATOR))
     res.checks_performed += 1
+    if arp_skipped:
+        res.findings.append(Finding(
+            MODULE, "Malformed or unsupported ARP packets skipped",
+            Severity.INFO, Origin.INCONCLUSIVE,
+            "Some ARP packets were truncated, malformed or not "
+            "Ethernet/IPv4. They were left out of the ARP conflict check, so "
+            "that check is incomplete.",
+            evidence=f"{arp_skipped} ARP packet(s) skipped",
+            recommendation="Inspect these packets in an authorised packet "
+                           "viewer."))
     for ip, macs in arp_map.items():
         if len(macs) > 1:
             res.findings.append(Finding(
