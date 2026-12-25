@@ -119,15 +119,13 @@ Open the local address:
 
 ## Testing Results
 
-Windows 11 verification:
-- 111 automated tests passed.
-- Python compilation successful.
-- Six application workflows tested successfully.
-- Localhost binding verified.
-- Temporary upload cleanup checked.
+Latest verified automated run (Windows 11, Python 3.15.0, Scapy 2.8.0):
+- Full test suite: 484 passed, 0 failed.
+- New University Edition release-fix tests: 7 passed.
+- Python compilation: successful.
+- Full test runtime: 657.39 seconds.
 
-See `docs/test_report.md` and `TASK3_CHANGELOG.md` for details.
-
+Earlier application workflow checks were completed on 2026-12-19. See `docs/test_report.md` for details and testing limitations.
 ## Security and Privacy
 
 - Streamlit is configured to listen on `127.0.0.1`.
@@ -142,6 +140,9 @@ See `docs/test_report.md` and `TASK3_CHANGELOG.md` for details.
 - Device profiles and attack simulations are educational.
 - Windows Wi-Fi inspection depends on available `netsh wlan` output.
 - PCAP findings depend on the packets and protocols present in the capture.
+- IPv6 traffic is counted and reported as not analysed; cleartext, credential and ARP checks cover IPv4 only.
+- The deauthentication/disassociation indicator counts frames over the whole capture, not per time window or access point.
+- Very large captures can produce very long evidence lists and reports. PDF evidence is shortened after 600 characters.
 - Some wireless checks require 802.11 information that ordinary captures may not contain.
 - A SHA-256 match confirms equality with the supplied baseline, not firmware authenticity.
 - Findings indicate potential security issues and do not automatically prove an active attack.

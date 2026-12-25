@@ -20,8 +20,8 @@ from wireless.security_checker import assess_security
 logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
 from scapy.all import (ARP, TCP, CookedLinux, Dot11, Dot11Beacon,  # noqa: E402
                        Dot11Deauth, Dot11Disas, Dot11FCS, Dot11ProbeResp,
-                       Dot1Q, EAPOL, Ether, IP, Raw, RadioTap, PcapReader,
-                       SNAP, conf)
+                       Dot1Q, EAPOL, Ether, IP, IPv6, Raw, RadioTap,
+                       PcapReader, SNAP, conf)
 try:  # QoS data frames carry an extra layer before the (encrypted) payload
     from scapy.all import Dot11QoS  # noqa: E402
 except ImportError:  # pragma: no cover - very old Scapy
@@ -225,6 +225,7 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
     credentials: list[tuple[str, str]] = []
     detector = CredentialDetector()      # HTTP Basic and Telnet
     arp_skipped = 0
+    ipv6 = 0
     total = 0                  # packets analysed
     read = 0                   # packets returned by the reader
     truncated = False
@@ -292,6 +293,8 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
                             arp_skipped += 1
                         elif arp.op == 2:
                             arp_map[arp.psrc].add(arp.hwsrc.lower())
+                    if pkt.haslayer(IPv6):
+                        ipv6 += 1
                     if pkt.haslayer(TCP) and pkt.haslayer(IP):
                         tcp = pkt[TCP]
                         port = next((x for x in (tcp.dport, tcp.sport)
@@ -302,7 +305,10 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
                             if pkt.haslayer(Raw):
                                 data = bytes(pkt[Raw].load)
                                 low = data.lower()
-                                if port == 21 and low.startswith(b"pass "):
+                                # Only the client sends PASS; a server
+                                # reply starting "pass " is not a password.
+                                if (tcp.dport == 21 and low.startswith(b"pass ")
+                                        and data[5:].strip()):
                                     credentials.append(("FTP", "PASS command"))
                 except MemoryError:
                     raise
@@ -477,6 +483,16 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
             recommendation="Review the session in an authorised packet "
                            "viewer and use encrypted protocols.",
             kind=FindingKind.INDICATOR))
+    if ipv6:
+        res.findings.append(Finding(
+            MODULE, "IPv6 traffic not analysed", Severity.INFO,
+            Origin.INCONCLUSIVE,
+            "The cleartext protocol, credential and address conflict checks "
+            "cover IPv4 and ARP only. A missing finding does not show that "
+            "the IPv6 traffic is safe.",
+            evidence=f"{ipv6} IPv6 packet(s)",
+            recommendation="Inspect the IPv6 traffic in an authorised packet "
+                           "viewer."))
     res.checks_performed += 1
     if arp_skipped:
         res.findings.append(Finding(

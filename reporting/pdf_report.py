@@ -70,7 +70,12 @@ def write_pdf_report(data: dict, path: str | Path | None = None) -> Path:
                     ParagraphStyle("s", parent=body, textColor=colors.grey)))
         el.append(P(f["description"]))
         if f["evidence"]:
-            el.append(Preformatted(f["evidence"][:600], mono))
+            text = f["evidence"]
+            if len(text) > 600:
+                text = text[:600] + " ... [shortened; see the HTML/JSON report]"
+            # Preformatted does not wrap by itself: long lines left the page.
+            el.append(Preformatted(text, mono, maxLineLength=110,
+                                   splitChars=" ,;="))
         if f["recommendation"]:
             el.append(Paragraph("<b>Recommendation:</b> "
                                 + escape(f["recommendation"]), body))
