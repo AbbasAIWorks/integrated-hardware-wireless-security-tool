@@ -12,6 +12,7 @@ from core.logger import get_logger
 from core.models import (Finding, FindingKind, ModuleResult, Origin,
                          Severity)
 from wireless import ie_parser
+from wireless.capture_check import CaptureCheck, inspect_capture
 from wireless.credential_detector import CredentialDetector
 from wireless.ie_parser import SecurityInfo, classify_security, parse_rsn
 from wireless.security_checker import assess_security
@@ -20,7 +21,7 @@ logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
 from scapy.all import (ARP, TCP, CookedLinux, Dot11, Dot11Beacon,  # noqa: E402
                        Dot11Deauth, Dot11Disas, Dot11FCS, Dot11ProbeResp,
                        Dot1Q, EAPOL, Ether, IP, Raw, RadioTap, PcapReader,
-                       SNAP)
+                       SNAP, conf)
 try:  # QoS data frames carry an extra layer before the (encrypted) payload
     from scapy.all import Dot11QoS  # noqa: E402
 except ImportError:  # pragma: no cover - very old Scapy
@@ -169,6 +170,50 @@ def validate_pcap(path: str | Path) -> Path:
     return p
 
 
+def _integrity_findings(res: ModuleResult, check: CaptureCheck,
+                        errors: list[str], limit_reached: bool) -> None:
+    """Report, by cause, everything that makes the analysis partial."""
+    cut = check.snaplen_cut
+    damaged = check.damaged + ([
+        f"{check.malformed} malformed packet block(s) not analysed"]
+        if check.malformed else [])
+    unsupported = check.unsupported + ([
+        f"{check.misread} packet(s) not analysed"] if check.misread else [])
+    res.details["capture_integrity"] = {
+        "complete": not (check.incomplete or check.damaged or
+                         check.unsupported or errors or cut or limit_reached),
+        "incomplete": check.incomplete, "damaged": damaged,
+        "unsupported": unsupported,
+        "snaplen_truncated_packets": cut, "analysis_errors": errors}
+    partial = (" Results cover only what could be read; a missing finding "
+               "does not show that there is no problem.")
+    for title, reasons, description, advice in (
+            ("Capture file is incomplete", check.incomplete,
+             "The file ends before its last structure is complete, for "
+             "example after an interrupted capture or copy.",
+             "Copy or capture the file again."),
+            ("Capture file has structural errors", damaged,
+             "Parts of the file contradict the capture format.",
+             "Obtain an undamaged copy or capture again."),
+            ("Unsupported capture content", unsupported,
+             "The file contains content this tool cannot analyse. This does "
+             "not mean the file is damaged.",
+             "Convert or capture with a supported link type."),
+            ("Snaplen-truncated packets", [
+                f"{cut} packet(s) stored shorter than sent"] if cut else [],
+             "The capture kept only the start of some packets. This is a "
+             "capture setting, not file damage.",
+             "Capture with a full snapshot length (snaplen)."),
+            ("Some packets could not be analysed", errors,
+             "Reading or decoding failed for part of the capture.",
+             "Inspect the capture in an authorised packet viewer.")):
+        if reasons:
+            res.findings.append(Finding(
+                MODULE, title, Severity.INFO, Origin.INCONCLUSIVE,
+                description + partial, evidence="; ".join(reasons),
+                recommendation=advice))
+
+
 def analyze_pcap(path: str | Path) -> ModuleResult:
     p = validate_pcap(path)
     res = ModuleResult(MODULE, p.name)
@@ -180,60 +225,106 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
     credentials: list[tuple[str, str]] = []
     detector = CredentialDetector()      # HTTP Basic and Telnet
     arp_skipped = 0
-    total = 0
+    total = 0                  # packets analysed
+    read = 0                   # packets returned by the reader
     truncated = False
 
-    try:
-        reader = PcapReader(str(p))
-    except Exception as exc:  # scapy raises varied exceptions
-        raise ValueError(f"Could not parse capture: {exc}") from exc
-    with reader:
-        for pkt in reader:
-            total += 1
-            if total > MAX_PCAP_PACKETS:
-                truncated = True
-                total -= 1
-                break
-            if pkt.haslayer(Dot11):
-                counts["dot11"] += 1
-                if pkt.haslayer(Dot11Beacon) or pkt.haslayer(Dot11ProbeResp):
-                    bssid = pkt[Dot11].addr3 or "unknown"
-                    known = aps.get(bssid)
-                    if known is None or known["status"] == "unknown":
-                        # A later, readable frame may replace an unreadable
-                        # (e.g. snaplen-truncated) first frame.
-                        new = classify_ap(pkt)
-                        if known is None or new["status"] != "unknown":
-                            aps[bssid] = new
-                if pkt.haslayer(Dot11Deauth):
-                    counts["deauth"] += 1
-                if pkt.haslayer(Dot11Disas):
-                    counts["disassoc"] += 1
-                if pkt[Dot11].FCfield & 0x40:
-                    counts["protected_data"] += 1
-                    wep_bssid = _wep_data_bssid(pkt)
-                    if wep_bssid:
-                        wep_frames[wep_bssid.lower()] += 1
-            if pkt.haslayer(EAPOL):
-                counts["eapol"] += 1
-            if _announces_arp(pkt):
-                arp = pkt.getlayer(ARP)
-                if arp is None or not _is_ipv4_ethernet_arp(arp):
-                    arp_skipped += 1
-                elif arp.op == 2:
-                    arp_map[arp.psrc].add(arp.hwsrc.lower())
-            if pkt.haslayer(TCP) and pkt.haslayer(IP):
-                tcp = pkt[TCP]
-                port = next((x for x in (tcp.dport, tcp.sport)
-                             if x in CLEARTEXT_PORTS), None)
-                if port is not None:
-                    cleartext[CLEARTEXT_PORTS[port]] += 1
-                    detector.observe(pkt)
-                    if pkt.haslayer(Raw):
-                        data = bytes(pkt[Raw].load)
-                        low = data.lower()
-                        if port == 21 and low.startswith(b"pass "):
-                            credentials.append(("FTP", "PASS command"))
+    read_error = None
+    failed: dict[str, int] = defaultdict(int)    # exception type -> packets
+    undecoded = 0
+
+    # One handle, owned here, so it is closed on every path (also when the
+    # reader's constructor fails).
+    with open(p, "rb") as fh:
+        check = inspect_capture(fh, MAX_PCAP_PACKETS)
+        fh.seek(0)
+        try:
+            reader = PcapReader(fh)
+        except Exception as exc:  # scapy raises varied exceptions
+            raise ValueError(f"Could not parse capture: {exc}") from exc
+        with reader:
+            packets = iter(reader)
+            while read != check.stop_after:
+                try:
+                    pkt = next(packets)
+                except StopIteration:
+                    break
+                except MemoryError:
+                    raise
+                except Exception as exc:
+                    read_error = type(exc).__name__
+                    break
+                read += 1
+                if read > MAX_PCAP_PACKETS:
+                    truncated = True
+                    break
+                if read in check.skip:       # malformed or wrongly decoded
+                    continue
+                total += 1
+                if pkt.__class__ is conf.raw_layer:
+                    undecoded += 1
+                try:
+                    if pkt.haslayer(Dot11):
+                        counts["dot11"] += 1
+                        if pkt.haslayer(Dot11Beacon) or pkt.haslayer(Dot11ProbeResp):
+                            bssid = pkt[Dot11].addr3 or "unknown"
+                            known = aps.get(bssid)
+                            if known is None or known["status"] == "unknown":
+                                # A later, readable frame may replace an unreadable
+                                # (e.g. snaplen-truncated) first frame.
+                                new = classify_ap(pkt)
+                                if known is None or new["status"] != "unknown":
+                                    aps[bssid] = new
+                        if pkt.haslayer(Dot11Deauth):
+                            counts["deauth"] += 1
+                        if pkt.haslayer(Dot11Disas):
+                            counts["disassoc"] += 1
+                        if pkt[Dot11].FCfield & 0x40:
+                            counts["protected_data"] += 1
+                            wep_bssid = _wep_data_bssid(pkt)
+                            if wep_bssid:
+                                wep_frames[wep_bssid.lower()] += 1
+                    if pkt.haslayer(EAPOL):
+                        counts["eapol"] += 1
+                    if _announces_arp(pkt):
+                        arp = pkt.getlayer(ARP)
+                        if arp is None or not _is_ipv4_ethernet_arp(arp):
+                            arp_skipped += 1
+                        elif arp.op == 2:
+                            arp_map[arp.psrc].add(arp.hwsrc.lower())
+                    if pkt.haslayer(TCP) and pkt.haslayer(IP):
+                        tcp = pkt[TCP]
+                        port = next((x for x in (tcp.dport, tcp.sport)
+                                     if x in CLEARTEXT_PORTS), None)
+                        if port is not None:
+                            cleartext[CLEARTEXT_PORTS[port]] += 1
+                            detector.observe(pkt)
+                            if pkt.haslayer(Raw):
+                                data = bytes(pkt[Raw].load)
+                                low = data.lower()
+                                if port == 21 and low.startswith(b"pass "):
+                                    credentials.append(("FTP", "PASS command"))
+                except MemoryError:
+                    raise
+                except Exception as exc:
+                    # Only the type is kept: a message could quote payload.
+                    failed[type(exc).__name__] += 1
+
+    errors = []
+    if read_error:
+        errors.append(f"the reader failed after packet {read} ({read_error})")
+    elif read < check.packets and not truncated:
+        errors.append(f"the reader stopped after {read} of {check.packets} "
+                      "packet record(s)")
+    for name, n in sorted(failed.items()):
+        errors.append(f"{n} packet(s) raised {name} during analysis")
+    if undecoded and not check.unsupported:
+        errors.append(f"{undecoded} packet(s) could not be decoded")
+    if check.oversized:
+        errors.append(f"{check.oversized} packet(s) were longer than the "
+                      "reader keeps")
+    if errors:
+        log.warning("Capture only partly analysed: %s", "; ".join(errors))
 
     confirmed, possible = detector.results()
     credentials += confirmed
@@ -248,6 +339,7 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
                 "akm": sorted(a["akm"])} for b, a in aps.items()},
         "cleartext_packets": dict(cleartext),
     })
+    _integrity_findings(res, check, errors, truncated)
     res.findings.append(Finding(
         MODULE, "Capture profile", Severity.INFO, Origin.FILE,
         f"Parsed {total} packet(s): {counts['dot11']} 802.11 frame(s), "
@@ -259,15 +351,20 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
             f"Only the first {MAX_PCAP_PACKETS} packets were analyzed."))
 
     # --- 802.11 checks -------------------------------------------------
+    # Never say a frame type is absent when part of the file was not analysed.
+    partial = not res.details["capture_integrity"]["complete"]
     if counts["dot11"] == 0:
         res.checks_performed += 1
         res.findings.append(Finding(
             MODULE, "802.11 checks cannot be performed", Severity.INFO,
             Origin.INCONCLUSIVE,
-            "The capture contains no 802.11 frames (typical of captures "
+            ("No 802.11 frames were analysed, and the capture was only partly "
+             "analysed, so it may contain some. " if partial else "") +
+            ("" if partial else
+             "The capture contains no 802.11 frames (typical of captures "
             "taken on a normal Windows adapter). Beacon, encryption, "
             "deauthentication and handshake checks require a monitor-mode "
-            "capture.",
+            "capture."),
             recommendation="Capture on a monitor-mode capable adapter "
                            "(on networks you own/are authorised to test)."))
     else:
@@ -277,7 +374,9 @@ def analyze_pcap(path: str | Path) -> ModuleResult:
                 MODULE, "No beacon/probe-response frames", Severity.INFO,
                 Origin.INCONCLUSIVE,
                 "Encryption type of access points could not be determined "
-                "because no beacon or probe-response frames were present."))
+                "because no beacon or probe-response frames were "
+                + ("analysed (the capture is partial)." if partial
+                   else "present.")))
         for bssid, ap in aps.items():
             res.checks_performed += 1
             label = ap["ssid"] or "hidden"
